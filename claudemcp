@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+
+# claudemcp - Natural language MCP server installer for Claude Code
+# Uses Claude CLI with context data to generate and execute valid MCP commands
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONTEXT_DIR="$SCRIPT_DIR/context-data"
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+usage() {
+    cat << EOF
+Usage: claudemcp [OPTIONS] "<description>"
+
+Natural language MCP server installer for Claude Code.
+Uses Claude AI to generate valid 'claude mcp add' commands from your description.
+
+OPTIONS:
+    -e, --execute       Execute the generated command immediately
+    -s, --scope SCOPE   Specify scope: local, project, or user (default: local)
+    -h, --help          Show this help message
+
+EXAMPLES:
+    # Generate command only (default)
+    claudemcp "install notion"
+    claudemcp "add github integration"
+
+    # Generate and execute
+    claudemcp --execute "install stripe for payments"
+
+    # Generate with specific scope
+    claudemcp --scope project "add sentry for error monitoring"
+
+    # Complex request
+    claudemcp -e "I need to connect to my postgres database at localhost:5432"
+
+DESCRIPTION:
+    This tool wraps the Claude CLI and provides it with MCP command syntax
+    context to help generate valid installation commands. Describe what you
+    want to install in natural language, and Claude will generate the proper
+    'claude mcp add' command using the correct syntax.
+
+EOF
+}
+
+# Check if claude CLI is available
+check_claude() {
+    if ! command -v claude &> /dev/null; then
+        echo -e "${RED}Error: 'claude' CLI not found${NC}" >&2
+        echo "Please install Claude Code CLI first: https://docs.claude.com/en/docs/claude-code" >&2
+        exit 1
+    fi
+}
+
+# Check if context files exist
+check_context() {
+    if [[ ! -d "$CONTEXT_DIR" ]]; then
+        echo -e "${RED}Error: Context directory not found at $CONTEXT_DIR${NC}" >&2
+        exit 1
+    fi
+
+    if [[ ! -f "$CONTEXT_DIR/ai-reference.md" ]]; then
+        echo -e "${RED}Error: ai-reference.md not found in context directory${NC}" >&2
+        exit 1
+    fi
+}
+
+# Build the prompt with context
+build_prompt() {
+    local user_request="$1"
+    local scope="${2:-local}"
+
+    cat << EOF
+You are an expert at generating valid Claude Code MCP installation commands.
+
+Your task: Generate ONLY the exact 'claude mcp add' command to fulfill the user's request.
+Do not explain, do not add commentary, just output the command.
+
+Context about MCP command syntax:
+$(cat "$CONTEXT_DIR/ai-reference.md" 2>/dev/null || echo "# Context data not available")
+
+Available MCP servers reference:
+$(cat "$CONTEXT_DIR/server-catalog.md" 2>/dev/null || echo "# Server catalog not available")
+
+User's request: $user_request
+
+Scope preference: $scope
+
+Rules:
+1. Output ONLY the command, nothing else
+2. Use --scope $scope if it's not 'local'
+3. For OAuth servers, note that authentication happens after with /mcp command
+4. For API key servers, use --env flags with placeholder values like YOUR_API_KEY
+5. For stdio servers, remember the -- separator before the command
+6. Use the exact URLs and package names from the reference
+7. If the request is unclear, make a reasonable interpretation based on common use cases
+8. If you genuinely cannot determine what they want, output: ERROR: <brief reason>
+
+Generate the command:
+EOF
+}
+
+# Parse command line arguments
+EXECUTE=false
+SCOPE="local"
+USER_REQUEST=""
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -e|--execute)
+            EXECUTE=true
+            shift
+            ;;
+        -s|--scope)
+            SCOPE="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            echo -e "${RED}Error: Unknown option $1${NC}" >&2
+            usage
+            exit 1
+            ;;
+        *)
+            USER_REQUEST="$1"
+            shift
+            ;;
+    esac
+done
+
+# Validate scope
+if [[ ! "$SCOPE" =~ ^(local|project|user)$ ]]; then
+    echo -e "${RED}Error: Invalid scope '$SCOPE'. Must be: local, project, or user${NC}" >&2
+    exit 1
+fi
+
+# Check for user request
+if [[ -z "$USER_REQUEST" ]]; then
+    echo -e "${RED}Error: No description provided${NC}" >&2
+    echo ""
+    usage
+    exit 1
+fi
+
+# Validate environment
+check_claude
+check_context
+
+# Generate the command using Claude
+echo -e "${BLUE}Generating MCP command...${NC}"
+PROMPT=$(build_prompt "$USER_REQUEST" "$SCOPE")
+
+# Use claude CLI to generate the command
+# Using --no-color to get clean output, and piping through grep to extract just the command
+GENERATED_CMD=$(echo "$PROMPT" | claude --no-stream 2>/dev/null | grep -E "^claude mcp add" | head -1)
+
+if [[ -z "$GENERATED_CMD" ]]; then
+    # Try to extract error message if Claude couldn't generate
+    ERROR_MSG=$(echo "$PROMPT" | claude --no-stream 2>/dev/null | grep -E "^ERROR:" | head -1)
+    if [[ -n "$ERROR_MSG" ]]; then
+        echo -e "${RED}$ERROR_MSG${NC}" >&2
+    else
+        echo -e "${RED}Error: Could not generate a valid command${NC}" >&2
+        echo -e "${YELLOW}Claude's response didn't contain a valid 'claude mcp add' command${NC}" >&2
+    fi
+    exit 1
+fi
+
+# Display the generated command
+echo ""
+echo -e "${GREEN}Generated command:${NC}"
+echo -e "${YELLOW}$GENERATED_CMD${NC}"
+echo ""
+
+# Execute if requested
+if [[ "$EXECUTE" == true ]]; then
+    echo -e "${BLUE}Executing command...${NC}"
+    echo ""
+    eval "$GENERATED_CMD"
+
+    if [[ $? -eq 0 ]]; then
+        echo ""
+        echo -e "${GREEN}✓ MCP server added successfully${NC}"
+
+        # Check if this might need OAuth authentication
+        if [[ "$GENERATED_CMD" =~ "--transport http" ]] || [[ "$GENERATED_CMD" =~ "--transport sse" ]]; then
+            echo -e "${YELLOW}Note: If this server requires OAuth, authenticate with: ${NC}claude${YELLOW} then run: ${NC}/mcp"
+        fi
+    else
+        echo ""
+        echo -e "${RED}✗ Command execution failed${NC}" >&2
+        exit 1
+    fi
+else
+    echo -e "${BLUE}To execute this command, run:${NC}"
+    echo "$GENERATED_CMD"
+    echo ""
+    echo -e "${BLUE}Or use:${NC} claudemcp --execute \"$USER_REQUEST\""
+fi
